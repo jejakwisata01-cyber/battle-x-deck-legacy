@@ -1,35 +1,40 @@
-// src/lib/draft.js
-// Impor modul yang dibutuhkan
-import { characterDB } from '../data/character-data.js'; // Perbaikan path impor
-import { listenRoom, updateRoomData } from './network.js'; // Perbaikan path impor
-import { setState } from './sceneManager.js'; // Perbaikan path impor
+// src/draft.js
+// Draft system untuk BATTLE X DECK : LEGACY
+// Support: Solo Mode & PvP Mode (Room & Matchmaking)
+
+import { characterDB } from './data/character-data.js';
+import { listenRoom, updateRoomData } from './network.js';
+import { setState } from './lib/sceneManager.js';
+import { getCharacterImage } from './asset-loader.js';
 
 // --- State Global Draft ---
 let currentDraftState = {
-  // --- Data Karakter ---
-  allCharacters: Object.keys(characterDB), // Daftar semua karakter yang tersedia
-  availableCharacters: [], // Karakter yang belum dibanned/dipick
-
-  // --- State Draft ---
-  bannedCharacters: [],   // Karakter yang telah dibanned
-  picksTeamA: [],         // Karakter yang dipilih oleh Tim A
-  picksTeamB: [],         // Karakter yang dipilih oleh Tim B
-  turn: 'A',              // Giliran saat ini ('A' atau 'B')
-  timer: 30,              // Timer untuk fase/giliran saat ini (detik)
-  phase: 'ban',           // Fase saat ini ('ban' atau 'pick')
-  pickOrder: [],          // Urutan pick (misal: ['A', 'B', 'B', 'A', ...])
-
-  // --- Informasi Room dan Pemain ---
+  // Data karakter
+  allCharacters: Object.keys(characterDB), // 18 karakter
+  availableCharacters: [],
+  
+  // State draft
+  bannedCharacters: [],
+  picksTeamA: [],
+  picksTeamB: [],
+  turn: 'A',
+  timer: 30,
+  phase: 'ban', // 'ban', 'pick'
+  pickOrder: [], // Untuk snake draft
+  
+  // Room & Player info
   roomId: null,
-  localPlayerRole: null,  // Role pemain lokal ('A' atau 'B')
-  localPlayerDid: null,   // DID pemain lokal (diperlukan dari context login/room)
-
-  // --- Referensi dan Callback ---
-  unsubscribe: null,      // Fungsi untuk berhenti mendengarkan Firebase
-  onDraftComplete: null,  // Callback ketika draft selesai
+  gameMode: 'solo', // 'solo', 'pvp_room', 'pvp_matchmaking'
+  localPlayerRole: null, // 'A' atau 'B'
+  localPlayerDid: null,
+  
+  // References
+  unsubscribe: null,
+  onDraftComplete: null,
 };
 
 let countdownInterval = null;
+let isConfirmed = false; // Mencegah double-click
 
 // --- Fungsi Utilitas ---
 function resetDraftState() {
@@ -38,10 +43,10 @@ function resetDraftState() {
     currentDraftState.unsubscribe();
     currentDraftState.unsubscribe = null;
   }
-  // Reset ke nilai default, pertahankan roomId dan callback jika diperlukan ulang
+  isConfirmed = false;
   currentDraftState = {
     ...currentDraftState,
-    availableCharacters: [...currentDraftState.allCharacters],
+    availableCharacters: [...Object.keys(characterDB)],
     bannedCharacters: [],
     picksTeamA: [],
     picksTeamB: [],
@@ -49,73 +54,71 @@ function resetDraftState() {
     timer: 30,
     phase: 'ban',
     pickOrder: [],
-    localPlayerRole: null, // Perlu ditentukan ulang dari room data
+    localPlayerRole: null,
     unsubscribe: null,
   };
 }
 
 // --- Fungsi Utama ---
 /**
- * Memulai fase draft.
- * @param {string} roomId - ID room Firebase.
- * @param {string} playerDid - DID pemain lokal.
- * @param {Function} onDraftComplete - Callback saat draft selesai: (picksTeamA, picksTeamB) => void
+ * Memulai draft
+ * @param {string} roomId - ID room Firebase
+ * @param {string} playerDid - DID pemain lokal
+ * @param {string} gameMode - Mode game: 'solo', 'pvp_room', 'pvp_matchmaking'
+ * @param {Function} onDraftComplete - Callback: (picksTeamA, picksTeamB) => void
  */
-export function startDraft(roomId, playerDid, onDraftComplete) {
-  console.log(`🎯 Memulai Draft untuk room: ${roomId}`);
-  resetDraftState(); // Reset state sebelum memulai
+export function startDraft(roomId, playerDid, gameMode = 'solo', onDraftComplete) {
+  console.log(`🎯 Memulai Draft untuk room: ${roomId}, Mode: ${gameMode}`);
+  resetDraftState();
+  
   currentDraftState.roomId = roomId;
   currentDraftState.localPlayerDid = playerDid;
+  currentDraftState.gameMode = gameMode;
   currentDraftState.onDraftComplete = onDraftComplete;
 
-  // Tentukan role pemain lokal berdasarkan data room (akan diperbarui saat mendengar room)
-  // Untuk sementara, kita asumsikan role berdasarkan logika sederhana atau default 'A'
-  // Role yang benar akan ditentukan saat mendengar data room pertama kali.
+  // Untuk mode solo, langsung set role pemain sebagai A, BOT sebagai B
+  if (gameMode === 'solo') {
+    currentDraftState.localPlayerRole = 'A';
+    console.log('🤖 Mode Solo: Player = Tim A, BOT = Tim B');
+    // Dalam mode solo, BOT tidak ban, langsung pick
+    // Server akan generate BOT picks di awal
+  }
 
-  // Mulai mendengarkan perubahan di room
+  // Mulai listener
   currentDraftState.unsubscribe = listenRoom(roomId, (roomData) => {
     if (roomData) {
-        onRoomDataUpdate(roomData);
+      onRoomDataUpdate(roomData);
     } else {
-        console.error("❌ Room data tidak ditemukan atau draft telah dihentikan.");
-        // Hentikan draft jika room tidak ada
-        resetDraftState();
-        // Navigasi kembali ke lobby atau tampilkan pesan error
-        // setState('lobby'); // Atau state error yang sesuai
+      console.error("❌ Room tidak ditemukan.");
+      resetDraftState();
+      setState('lobby');
     }
   });
 
-  // Tampilkan UI awal
+  // Tampilkan UI
   updateDraftUI();
+  startTimer();
 }
 
 /**
- * Menangani pembaruan data room dari Firebase.
- * @param {Object} roomData - Data terbaru dari /gameRooms/{roomId}.
+ * Handler update dari Firebase
  */
-async function onRoomDataUpdate(roomData) {
-  // 1. Tentukan Role Pemain Lokal (hanya sekali saat data pertama kali diterima)
-  if (currentDraftState.localPlayerRole === null && roomData.players) {
+function onRoomDataUpdate(roomData) {
+  // Tentukan role pemain (untuk PvP)
+  if (currentDraftState.localPlayerRole === null && 
+      currentDraftState.gameMode !== 'solo' && 
+      roomData.players) {
     const playerDids = Object.keys(roomData.players);
     const localIndex = playerDids.indexOf(currentDraftState.localPlayerDid);
-    if (localIndex !== -1) {
-        currentDraftState.localPlayerRole = localIndex === 0 ? 'A' : 'B';
-        console.log(`🧑‍🤝‍🧑 Role pemain lokal ditentukan: Tim ${currentDraftState.localPlayerRole}`);
-    } else {
-        console.warn("⚠️ DID pemain lokal tidak ditemukan dalam data room.");
-        // Tangani error: Pemain tidak valid untuk room ini
-        resetDraftState();
-        // setState('error', { message: "Anda bukan bagian dari room ini." });
-        return;
-    }
+    currentDraftState.localPlayerRole = localIndex === 0 ? 'A' : 'B';
+    console.log(`👤 Role: Tim ${currentDraftState.localPlayerRole}`);
   }
 
-  // 2. Perbarui state draft dari data room
+  // Update state dari Firebase
   const draftData = roomData.draft || {};
   currentDraftState.bannedCharacters = draftData.bannedCharacters || [];
   currentDraftState.picksTeamA = draftData.picksTeamA || [];
   currentDraftState.picksTeamB = draftData.picksTeamB || [];
-  // Filter karakter yang tersedia berdasarkan yang belum dibanned/dipick
   currentDraftState.availableCharacters = currentDraftState.allCharacters.filter(
     k => !currentDraftState.bannedCharacters.includes(k) &&
          !currentDraftState.picksTeamA.includes(k) &&
@@ -123,278 +126,275 @@ async function onRoomDataUpdate(roomData) {
   );
 
   currentDraftState.turn = draftData.turn || 'A';
-  currentDraftState.timer = draftData.timer !== undefined ? draftData.timer : (currentDraftState.phase === 'ban' ? 30 : 60);
   currentDraftState.phase = draftData.phase || 'ban';
-
-  // 3. Inisialisasi urutan pick jika belum ada dan fase pick dimulai
-  if (currentDraftState.phase === 'pick' && currentDraftState.pickOrder.length === 0) {
-     initializePickOrder();
+  
+  // Update timer dari server (sync)
+  if (draftData.timer !== undefined) {
+    currentDraftState.timer = draftData.timer;
   }
 
-  // 4. Perbarui UI
+  // Inisialisasi pick order untuk snake draft
+  if (currentDraftState.phase === 'pick' && currentDraftState.pickOrder.length === 0) {
+    initializePickOrder();
+  }
+
+  // Update UI
   updateDraftUI();
 
-  // 5. Periksa kondisi akhir draft
+  // Cek apakah draft selesai
   checkDraftCompletion();
 }
 
 /**
- * Menginisialisasi urutan pick berdasarkan aturan snake pick.
- * Misalnya untuk 6 karakter: A -> B -> B -> A -> A -> B
+ * Inisialisasi urutan pick (snake draft)
+ * A -> B -> B -> A -> A -> B -> B -> A -> A -> B -> B -> A
  */
 function initializePickOrder() {
-    const order = [];
-    const totalPicks = 6; // Jumlah karakter yang dipilih per tim
-    let isSnake = false;
-    for (let i = 0; i < totalPicks; i++) {
-        if (isSnake) {
-            order.push('B', 'A');
-        } else {
-            order.push('A', 'B');
-        }
-        isSnake = !isSnake;
+  const order = [];
+  const roundTrips = 6; // 6 karakter per tim = 6 round trip
+  for (let i = 0; i < roundTrips; i++) {
+    if (i % 2 === 0) {
+      order.push('A', 'B');
+    } else {
+      order.push('B', 'A');
     }
-    currentDraftState.pickOrder = order;
-    console.log("🔄 Urutan pick diinisialisasi:", currentDraftState.pickOrder);
+  }
+  currentDraftState.pickOrder = order;
+  console.log('🔄 Pick order:', order);
 }
 
 /**
- * Memperbarui tampilan UI draft berdasarkan state saat ini.
+ * Update UI Draft
  */
 function updateDraftUI() {
   const root = document.getElementById('ui-root');
-  if (!root) {
-    console.error("❌ Elemen UI root tidak ditemukan.");
-    return;
-  }
+  if (!root) return;
+
+  const isSolo = currentDraftState.gameMode === 'solo';
+  const isMyTurn = currentDraftState.turn === currentDraftState.localPlayerRole;
+  const phaseText = currentDraftState.phase === 'ban' ? 'BAN' : 'PICK';
 
   root.innerHTML = `
-    <div class="ui-panel">
-      <h1>DRAFT - Fase ${currentDraftState.phase === 'ban' ? 'Ban' : 'Pick'} (${currentDraftState.timer}s)</h1>
-      <div id="timer">⏱️ Sisa Waktu: <span id="timeLeft">${currentDraftState.timer}</span>s</div>
-      <div id="turnInfo">🎲 Giliran: Tim ${currentDraftState.turn}</div>
-      <div id="playerRoles" style="margin-bottom: 10px;">
-        👤 Kamu: Tim ${currentDraftState.localPlayerRole || '...'}
+    <div class="draft-ui-container">
+      <div class="draft-header">
+        <h1>DRAFT - ${phaseText} PHASE</h1>
+        <div class="timer">⏱️ <span id="timeLeft">${currentDraftState.timer}</span>s</div>
+        <div class="turn-info">
+          ${isSolo ? '🤖 Mode Solo' : `🎲 Giliran: Tim ${currentDraftState.turn}`}
+          ${isSolo ? '' : `<br>👤 Kamu: Tim ${currentDraftState.localPlayerRole || '...'}`}
+        </div>
       </div>
 
-      <div id="banned">
-        <h3>🚫 Karakter Dibanned:</h3>
-        <div id="bannedList"></div>
+      <div class="draft-body">
+        <!-- Banned Characters -->
+        <div class="draft-section">
+          <h3>🚫 Banned (${currentDraftState.bannedCharacters.length}/${isSolo ? 2 : 2})</h3>
+          <div class="char-grid" id="bannedList"></div>
+        </div>
+
+        <!-- Picks -->
+        <div class="draft-picks">
+          <div class="draft-section">
+            <h3>🔵 Tim A (${currentDraftState.picksTeamA.length}/6) ${isSolo ? '- Kamu' : ''}</h3>
+            <div class="char-grid" id="picksA"></div>
+          </div>
+          <div class="draft-section">
+            <h3>🔴 Tim B (${currentDraftState.picksTeamB.length}/6) ${isSolo ? '- BOT' : ''}</h3>
+            <div class="char-grid" id="picksB"></div>
+          </div>
+        </div>
+
+        <!-- Available Characters -->
+        <div class="draft-section">
+          <h3>📋 Karakter Tersedia (${currentDraftState.availableCharacters.length})</h3>
+          <div class="char-grid-large" id="charList"></div>
+        </div>
       </div>
 
-      <div id="picks">
-        <h3>🔵 Karakter Tim A:</h3>
-        <div id="picksA"></div>
-        <h3>🔴 Karakter Tim B:</h3>
-        <div id="picksB"></div>
+      <div class="draft-status" id="statusLog">
+        ${isMyTurn ? (phaseText === 'BAN' ? 'Pilih karakter untuk di-ban!' : 'Pilih karakter untuk timmu!') : 'Menunggu...'}
       </div>
-
-      <div id="available">
-        <h3>📋 Karakter Tersedia:</h3>
-        <div id="charList"></div>
-      </div>
-
-      <div id="statusLog">Menunggu giliran...</div>
     </div>
   `;
 
-  const log = (msg) => {
-    document.getElementById('statusLog').textContent = msg;
-  };
+  // Render banned characters
+  renderCharacterList('bannedList', currentDraftState.bannedCharacters, false);
 
-  // Tampilkan karakter yang dibanned
-  const bannedList = document.getElementById('bannedList');
-  if (bannedList) {
-    bannedList.innerHTML = currentDraftState.bannedCharacters.map(k => `<span class="char-name">${characterDB[k]?.name || k}</span>`).join(', ') || '<em>Belum ada.</em>';
-  }
+  // Render picks
+  renderCharacterList('picksA', currentDraftState.picksTeamA, false);
+  renderCharacterList('picksB', currentDraftState.picksTeamB, false);
 
-  // Tampilkan karakter yang dipilih
-  const picksA = document.getElementById('picksA');
-  const picksB = document.getElementById('picksB');
-  if (picksA) {
-    picksA.innerHTML = currentDraftState.picksTeamA.map(k => `<span class="char-name">${characterDB[k]?.name || k}</span>`).join(', ') || '<em>Belum ada.</em>';
-  }
-  if (picksB) {
-    picksB.innerHTML = currentDraftState.picksTeamB.map(k => `<span class="char-name">${characterDB[k]?.name || k}</span>`).join(', ') || '<em>Belum ada.</em>';
-  }
-
-  // Tampilkan karakter tersedia
-  const charList = document.getElementById('charList');
-  if (charList) {
-    charList.innerHTML = '';
-    if (currentDraftState.availableCharacters.length === 0) {
-        charList.innerHTML = '<em>Semua karakter telah dipilih/dibanned.</em>';
-    } else {
-        currentDraftState.availableCharacters.forEach(key => {
-        const char = characterDB[key];
-        if (char) { // Pastikan karakter ada di DB
-            const btn = document.createElement('button');
-            btn.className = 'char-button';
-            btn.textContent = char.name;
-            btn.dataset.key = key;
-            btn.onclick = () => selectCharacter(key);
-            // Nonaktifkan tombol jika bukan giliran pemain lokal atau karakter tidak tersedia
-            if (currentDraftState.turn !== currentDraftState.localPlayerRole) {
-                btn.disabled = true;
-                btn.title = "Bukan giliranmu.";
-            }
-            charList.appendChild(btn);
-        }
-        });
-    }
-  }
-
-  // Perbarui log status
-  if (currentDraftState.turn === currentDraftState.localPlayerRole) {
-    log(currentDraftState.phase === 'ban' ? "Pilih karakter untuk dibanned." : "Pilih karakter untuk timmu.");
-  } else {
-    log(`Menunggu Tim ${currentDraftState.turn}...`);
-  }
-
-  // Mulai atau restart timer UI
-  startOrUpdateUITimer();
+  // Render available characters (clickable jika giliran pemain)
+  renderCharacterList('charList', currentDraftState.availableCharacters, isMyTurn);
 }
 
 /**
- * Memulai atau memperbarui timer mundur di UI.
+ * Render list karakter
  */
-function startOrUpdateUITimer() {
-  clearInterval(countdownInterval); // Hentikan timer sebelumnya jika ada
-  const timeLeftElement = document.getElementById('timeLeft');
-  if (timeLeftElement) {
-    timeLeftElement.textContent = currentDraftState.timer;
+function renderCharacterList(containerId, charKeys, isClickable) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+
+  container.innerHTML = '';
+
+  if (charKeys.length === 0) {
+    container.innerHTML = '<div class="empty-slot">Kosong</div>';
+    return;
   }
+
+  charKeys.forEach(key => {
+    const char = characterDB[key];
+    if (!char) return;
+
+    const charDiv = document.createElement('div');
+    charDiv.className = 'char-card' + (isClickable ? ' clickable' : '');
+    charDiv.innerHTML = `
+      <img src="./assets/images/${key.replace(/([A-Z])/g, '_$1').toLowerCase().substring(1)}.png" 
+           alt="${char.name}" 
+           onerror="this.src='./assets/images/placeholder.png'">
+      <div class="char-name">${char.name}</div>
+    `;
+
+    if (isClickable) {
+      charDiv.onclick = () => selectCharacter(key);
+    }
+
+    container.appendChild(charDiv);
+  });
+}
+
+/**
+ * Timer countdown
+ */
+function startTimer() {
+  clearInterval(countdownInterval);
+  updateTimerDisplay();
 
   countdownInterval = setInterval(() => {
     currentDraftState.timer--;
-    if (timeLeftElement) {
-        timeLeftElement.textContent = currentDraftState.timer;
-    }
+    updateTimerDisplay();
+
     if (currentDraftState.timer <= 0) {
-        clearInterval(countdownInterval);
-        // Timer habis, bisa ditangani di sini (misal, pilih karakter acak, atau biarkan server menangani)
-        console.log("⏰ Waktu draft habis untuk giliran ini.");
-        // Tidak perlu tindakan khusus di klien, server akan mengupdate giliran.
+      clearInterval(countdownInterval);
+      console.log('⏰ Waktu habis!');
+      
+      // Auto-select random jika giliran pemain
+      if (currentDraftState.turn === currentDraftState.localPlayerRole && 
+          currentDraftState.availableCharacters.length > 0 && 
+          !isConfirmed) {
+        const randomChar = currentDraftState.availableCharacters[
+          Math.floor(Math.random() * currentDraftState.availableCharacters.length)
+        ];
+        selectCharacter(randomChar);
+      }
     }
   }, 1000);
 }
 
+function updateTimerDisplay() {
+  const el = document.getElementById('timeLeft');
+  if (el) el.textContent = currentDraftState.timer;
+}
 
 /**
- * Memilih karakter (ban atau pick) oleh pemain lokal.
- * @param {string} characterKey - Key karakter yang dipilih.
+ * Pilih karakter (ban/pick)
  */
 async function selectCharacter(characterKey) {
-  // Validasi awal di klien
+  if (isConfirmed) return;
+  
   if (currentDraftState.turn !== currentDraftState.localPlayerRole) {
-    console.log("❌ Bukan giliranmu.");
+    console.log('❌ Bukan giliranmu');
     return;
   }
 
   if (!currentDraftState.availableCharacters.includes(characterKey)) {
-    console.log("❌ Karakter tidak tersedia.");
+    console.log('❌ Karakter tidak tersedia');
     return;
   }
 
-  if (currentDraftState.phase === 'ban' && currentDraftState.bannedCharacters.includes(characterKey)) {
-    console.log("❌ Karakter sudah dibanned.");
-    return;
-  }
+  isConfirmed = true;
+  clearInterval(countdownInterval);
 
-  if (currentDraftState.phase === 'pick') {
-    if (currentDraftState.picksTeamA.includes(characterKey) || currentDraftState.picksTeamB.includes(characterKey)) {
-      console.log("❌ Karakter sudah dipilih.");
-      return;
-    }
-    // Validasi urutan pick jika diperlukan
-    // ...
-  }
-
-  console.log(`✅ ${currentDraftState.localPlayerRole} memilih ${characterKey} untuk ${currentDraftState.phase}`);
+  console.log(`✅ Memilih ${characterKey} untuk ${currentDraftState.phase}`);
 
   try {
-    // Tentukan path dan data update berdasarkan fase dan tim
-    let updateData = {};
+    const updateData = {};
+    
     if (currentDraftState.phase === 'ban') {
-      updateData = {
-        [`draft/bannedCharacters`]: [...currentDraftState.bannedCharacters, characterKey],
-        [`draft/availableCharacters`]: currentDraftState.availableCharacters.filter(k => k !== characterKey),
-      };
-    } else if (currentDraftState.phase === 'pick') {
-      // Tentukan tim untuk pick berdasarkan urutan
-      const pickIndex = currentDraftState.picksTeamA.length + currentDraftState.picksTeamB.length;
-      const expectedTurn = currentDraftState.pickOrder[pickIndex] || 'A'; // Default ke A jika tidak ada
-
-      if (expectedTurn !== currentDraftState.turn) {
-         console.warn(`Giliran tidak sesuai dengan urutan pick. Diharapkan: ${expectedTurn}, Saat ini: ${currentDraftState.turn}`);
-         // Bisa memilih untuk tidak mengizinkan pick, atau membiarkan server memvalidasi
+      updateData[`draft/bannedCharacters`] = [...currentDraftState.bannedCharacters, characterKey];
+      
+      // Untuk solo mode, setelah player ban 2, langsung ke pick phase
+      if (currentDraftState.gameMode === 'solo' && 
+          currentDraftState.bannedCharacters.length + 1 >= 2) {
+        updateData[`draft/phase`] = 'pick';
+        updateData[`draft/timer`] = 60;
       }
-
+    } else if (currentDraftState.phase === 'pick') {
       if (currentDraftState.turn === 'A') {
         updateData[`draft/picksTeamA`] = [...currentDraftState.picksTeamA, characterKey];
-      } else if (currentDraftState.turn === 'B') {
+      } else {
         updateData[`draft/picksTeamB`] = [...currentDraftState.picksTeamB, characterKey];
       }
-      // Update available characters
-      updateData[`draft/availableCharacters`] = currentDraftState.availableCharacters.filter(k => k !== characterKey);
     }
 
-    // Update giliran berikutnya (logika sederhana, sebenarnya server yang mengatur)
+    // Next turn
     const nextTurn = currentDraftState.turn === 'A' ? 'B' : 'A';
     updateData[`draft/turn`] = nextTurn;
+    updateData[`draft/timer`] = currentDraftState.phase === 'ban' ? 30 : 60;
 
-    // Kirim update ke Firebase
     await updateRoomData(currentDraftState.roomId, updateData);
+    
+    // Reset flag setelah berhasil
+    setTimeout(() => { isConfirmed = false; }, 1000);
 
   } catch (error) {
-    console.error("❌ Gagal memperbarui draft di Firebase:", error);
-    // Tampilkan pesan error ke UI
-    const logElement = document.getElementById('statusLog');
-    if (logElement) logElement.textContent = "Gagal memilih karakter. Coba lagi.";
+    console.error('❌ Gagal update:', error);
+    isConfirmed = false;
   }
 }
 
 /**
- * Memeriksa apakah draft telah selesai dan memanggil callback jika ya.
+ * Cek apakah draft selesai
  */
 function checkDraftCompletion() {
-  const totalBans = 2; // 1 per tim
-  const totalPicks = 6; // 6 per tim
+  const isSolo = currentDraftState.gameMode === 'solo';
+  const totalBans = isSolo ? 2 : 2; // Solo: player ban 2, PvP: 1+1
+  const totalPicks = 6; // 6 karakter per tim
 
-  // Cek transisi fase ban -> pick
-  if (currentDraftState.phase === 'ban' && currentDraftState.bannedCharacters.length >= totalBans) {
-    console.log("🏁 Fase Ban selesai. Memasuki fase Pick.");
-    // Update state untuk fase pick di Firebase (biasanya dilakukan oleh server/logika room)
-    // Untuk simulasi, kita bisa mengasumsikan server telah melakukannya.
-    // UI akan diperbarui melalui onRoomDataUpdate saat server mengirim data baru.
-    return; // Tidak perlu lakukan apa-apa di klien untuk transisi ini
+  // Transisi ban -> pick
+  if (currentDraftState.phase === 'ban' && 
+      currentDraftState.bannedCharacters.length >= totalBans) {
+    console.log('🏁 Fase Ban selesai');
+    return;
   }
 
-  // Cek akhir draft
+  // Draft selesai
   if (currentDraftState.phase === 'pick' &&
       currentDraftState.picksTeamA.length >= totalPicks &&
       currentDraftState.picksTeamB.length >= totalPicks) {
-
-    console.log("🏆 Draft selesai!");
+    
+    console.log('🏆 Draft selesai!');
     clearInterval(countdownInterval);
+    
     if (currentDraftState.unsubscribe) {
-        currentDraftState.unsubscribe();
+      currentDraftState.unsubscribe();
     }
 
-    // Panggil callback dengan hasil akhir
     if (currentDraftState.onDraftComplete) {
-        currentDraftState.onDraftComplete(
-            [...currentDraftState.picksTeamA],
-            [...currentDraftState.picksTeamB]
-        );
+      currentDraftState.onDraftComplete(
+        [...currentDraftState.picksTeamA],
+        [...currentDraftState.picksTeamB]
+      );
     }
-    // Reset state untuk sesi draft berikutnya jika diperlukan
+
     resetDraftState();
   }
 }
 
-// Fungsi untuk membersihkan jika diperlukan (misalnya saat meninggalkan scene)
+/**
+ * Cleanup
+ */
 export function cleanupDraft() {
-    resetDraftState();
-    console.log("🧹 Draft state dibersihkan.");
+  resetDraftState();
+  console.log('🧹 Draft dibersihkan');
 }
